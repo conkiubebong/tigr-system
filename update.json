@@ -17,9 +17,7 @@
     }
   },
   "imports": [
-    "system",
-    "system_windows",
-    "system_linux"
+    "tigr_system"
   ],
   "verified_targets": [
     "windows-x64",
