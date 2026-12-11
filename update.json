@@ -1,4 +1,4 @@
-﻿{
+{
     "name":  "tigr-system",
     "description":  "Host information for Tigr on Windows and Linux: hostname, CPUs, memory, uptime, OS version, machine id, plus pure /proc, os-release and cgroup parsers.",
     "imports":  [
