@@ -2,3 +2,7 @@ package/
 *.zip
 check.zip
 system-probe.exe
+work/
+planning/
+__tgcache__/
+*.exe
