@@ -1,0 +1,20 @@
+{
+  "name": "tigr-system",
+  "description": "Bounded pure-Tigr host snapshot parsers inspired by Rust sysinfo and Go gopsutil.",
+  "imports": [
+    "system"
+  ],
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ],
+  "latest": "v0.1.2",
+  "versions": {
+    "v0.1.2": {
+      "url": "https://github.com/conkiubebong/tigr-system/releases/download/v0.1.2/tigr-system-v0.1.2.zip",
+      "sha256": "ddeef755ec6b7e504cff2b48a775218df18474e97b3b1fdf54b0e8a081cca860",
+      "date": "2026-12-11",
+      "dependencies": {}
+    }
+  }
+}

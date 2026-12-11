@@ -1,0 +1,31 @@
+import sys
+from system import parse_linux_meminfo, parse_linux_loadavg, parse_linux_cpu_stat, parse_windows_key_values, parse_macos_vm_stat, parse_macos_sysctl, merge_snapshots
+
+
+def main() -> int:
+    memory = parse_linux_meminfo("MemTotal:       2048 kB\nMemAvailable:    512 kB\n")
+    load = parse_linux_loadavg("1.250 0.500 0.125 3/99 1234\n")
+    cpu = parse_linux_cpu_stat("cpu  10 20 30 40 50\n")
+    snapshot = merge_snapshots(memory, load, cpu)
+    if snapshot.total_memory != 2097152 or snapshot.available_memory != 524288:
+        return 1
+    if snapshot.load1_milli != 1250 or snapshot.load5_milli != 500 or snapshot.load15_milli != 125:
+        return 2
+    if snapshot.process_count != 99 or snapshot.cpu_user_ticks != 10 or snapshot.cpu_system_ticks != 30:
+        return 3
+    if parse_linux_loadavg("bad input").load1_milli != 0:
+        return 4
+    windows = parse_windows_key_values("TotalVisibleMemorySize=1048576\nFreePhysicalMemory=524288\nLoadPercentage=37\n")
+    if windows.total_memory != 1073741824 or windows.available_memory != 536870912 or windows.load1_milli != 370:
+        return 5
+    mac_memory = parse_macos_vm_stat("Pages free: 10.\nPages inactive: 20.\nPages speculative: 2.\n", 4096)
+    if mac_memory.available_memory != 131072:
+        return 6
+    mac_total = parse_macos_sysctl("hw.memsize: 17179869184\n")
+    if mac_total.total_memory != 17179869184:
+        return 7
+    print("tigr-system snapshot checks passed")
+    return 0
+
+
+sys.exit(main())

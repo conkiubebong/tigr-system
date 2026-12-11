@@ -1,0 +1,226 @@
+"""Bounded host-metric parsers inspired by Rust sysinfo and Go gopsutil.
+
+The module parses caller-supplied snapshots only. It does not execute commands,
+open files, inspect other processes or make network requests.
+"""
+
+
+class SystemSnapshot:
+    """Portable host counters; zero means the source did not provide a value."""
+
+    total_memory: int
+    available_memory: int
+    cpu_user_ticks: int
+    cpu_system_ticks: int
+    load1_milli: int
+    load5_milli: int
+    load15_milli: int
+    process_count: int
+    error_line: int
+
+    def __init__(self) -> None:
+        self.total_memory = 0
+        self.available_memory = 0
+        self.cpu_user_ticks = 0
+        self.cpu_system_ticks = 0
+        self.load1_milli = 0
+        self.load5_milli = 0
+        self.load15_milli = 0
+        self.process_count = 0
+        self.error_line = 0
+
+
+def _decimal(text: str) -> int:
+    """Parse a bounded non-negative decimal value."""
+    if text == "":
+        return 0
+    value: int = 0
+    for char in text:
+        digit: int = ord(char) - 48
+        if digit < 0 or digit > 9 or value > 922337203685477580:
+            return 0
+        value = value * 10 + digit
+    return value
+
+
+def _scaled_decimal(text: str, scale: int) -> int:
+    """Parse a decimal fraction into an integer with ``scale`` thousandths."""
+    parts: list[str] = text.split(".")
+    if len(parts) > 2 or len(parts) == 0:
+        return 0
+    whole: int = _decimal(parts[0])
+    fraction: str = parts[1] if len(parts) == 2 else ""
+    if len(fraction) > 3:
+        fraction = fraction[0:3]
+    while len(fraction) < 3:
+        fraction += "0"
+    return whole * scale + _decimal(fraction)
+
+
+def _bytes_value(value: str, unit: str) -> int:
+    """Convert a memory quantity with a known binary unit, bounded to int64."""
+    amount: int = _decimal(value)
+    multiplier: int = 1
+    if unit == "kB" or unit == "KB":
+        multiplier = 1024
+    elif unit == "MB" or unit == "MiB":
+        multiplier = 1024 * 1024
+    elif unit == "GB" or unit == "GiB":
+        multiplier = 1024 * 1024 * 1024
+    if amount == 0 or amount > 9223372036854775807 // multiplier:
+        return 0
+    return amount * multiplier
+
+
+def _parts(line: str) -> list[str]:
+    """Split a bounded whitespace-separated line after an optional colon."""
+    colon: int = line.find(":")
+    if colon >= 0:
+        line = line[colon + 1:].strip()
+    raw: list[str] = line.split(" ")
+    result: list[str] = []
+    for item in raw:
+        if item != "":
+            result.append(item)
+    return result
+
+
+def parse_linux_meminfo(source: str) -> SystemSnapshot:
+    """Parse ``/proc/meminfo`` text without opening the file."""
+    result: SystemSnapshot = SystemSnapshot()
+    lines: list[str] = source.split("\n")
+    for raw in lines:
+        line: str = raw.strip()
+        if line.startswith("MemTotal:") or line.startswith("MemAvailable:"):
+            values: list[str] = _parts(line)
+            if len(values) == 0:
+                continue
+            unit: str = values[1] if len(values) > 1 else "kB"
+            amount: int = _bytes_value(values[0], unit)
+            if line.startswith("MemTotal:"):
+                result.total_memory = amount
+            else:
+                result.available_memory = amount
+    return result
+
+
+def parse_linux_loadavg(source: str) -> SystemSnapshot:
+    """Parse the first three fields of ``/proc/loadavg`` into thousandths."""
+    result: SystemSnapshot = SystemSnapshot()
+    values: list[str] = _parts(source.strip())
+    if len(values) >= 3:
+        result.load1_milli = _scaled_decimal(values[0], 1000)
+        result.load5_milli = _scaled_decimal(values[1], 1000)
+        result.load15_milli = _scaled_decimal(values[2], 1000)
+    if len(values) >= 4:
+        running: list[str] = values[3].split("/")
+        if len(running) == 2:
+            result.process_count = _decimal(running[1])
+    return result
+
+
+def parse_linux_cpu_stat(source: str) -> SystemSnapshot:
+    """Parse the aggregate ``cpu`` line from ``/proc/stat``."""
+    result: SystemSnapshot = SystemSnapshot()
+    lines: list[str] = source.split("\n")
+    for raw in lines:
+        line: str = raw.strip()
+        if not line.startswith("cpu "):
+            continue
+        values: list[str] = _parts(line)
+        if len(values) >= 3:
+            result.cpu_user_ticks = _decimal(values[1])
+            result.cpu_system_ticks = _decimal(values[3])
+        break
+    return result
+
+
+def parse_windows_key_values(source: str) -> SystemSnapshot:
+    """Parse bounded ``NAME=VALUE`` snapshots from Windows system adapters.
+
+    This accepts the stable text shape emitted by commands such as
+    ``wmic OS get FreePhysicalMemory,TotalVisibleMemorySize /value`` and
+    ``wmic cpu get LoadPercentage /value``. The caller captures the text;
+    this parser never starts WMIC or any other process.
+    """
+    result: SystemSnapshot = SystemSnapshot()
+    lines: list[str] = source.split("\n")
+    for raw in lines:
+        line: str = raw.strip()
+        equals: int = line.find("=")
+        if equals < 1:
+            continue
+        name: str = line[0:equals].strip().lower()
+        value: int = _decimal(line[equals + 1:].strip())
+        if name == "totalvisiblememorysize":
+            result.total_memory = value * 1024
+        elif name == "freephysicalmemory":
+            result.available_memory = value * 1024
+        elif name == "loadpercentage":
+            result.load1_milli = value * 10
+    return result
+
+
+def parse_macos_vm_stat(source: str, page_size: int) -> SystemSnapshot:
+    """Parse bounded ``vm_stat`` counters captured from macOS.
+
+    The parser reports the reclaimable memory estimate (free, inactive and
+    speculative pages) in bytes. It never invokes ``vm_stat`` itself.
+    """
+    result: SystemSnapshot = SystemSnapshot()
+    if page_size <= 0 or page_size > 1048576:
+        return result
+    available_pages: int = 0
+    lines: list[str] = source.split("\n")
+    for raw in lines:
+        line: str = raw.strip()
+        colon: int = line.find(":")
+        if colon < 0:
+            continue
+        name: str = line[0:colon].lower()
+        value_text: str = line[colon + 1:].strip()
+        if value_text.endswith("."):
+            value_text = value_text[0:len(value_text) - 1]
+        value: int = _decimal(value_text)
+        if name == "pages free" or name == "pages inactive" or name == "pages speculative":
+            if value > 9223372036854775807 // page_size:
+                return SystemSnapshot()
+            available_pages += value
+    if available_pages > 9223372036854775807 // page_size:
+        return SystemSnapshot()
+    result.available_memory = available_pages * page_size
+    return result
+
+
+def parse_macos_sysctl(source: str) -> SystemSnapshot:
+    """Parse bounded ``key: value`` or ``key=value`` memory snapshots."""
+    result: SystemSnapshot = SystemSnapshot()
+    lines: list[str] = source.split("\n")
+    for raw in lines:
+        line: str = raw.strip()
+        separator: int = line.find(":")
+        if separator < 0:
+            separator = line.find("=")
+        if separator < 1:
+            continue
+        name: str = line[0:separator].strip().lower()
+        if name != "hw.memsize":
+            continue
+        value: int = _decimal(line[separator + 1:].strip())
+        if value <= 9223372036854775807:
+            result.total_memory = value
+    return result
+
+
+def merge_snapshots(memory: SystemSnapshot, load: SystemSnapshot, cpu: SystemSnapshot) -> SystemSnapshot:
+    """Combine independent snapshots without inventing unavailable values."""
+    result: SystemSnapshot = SystemSnapshot()
+    result.total_memory = memory.total_memory
+    result.available_memory = memory.available_memory
+    result.load1_milli = load.load1_milli
+    result.load5_milli = load.load5_milli
+    result.load15_milli = load.load15_milli
+    result.process_count = load.process_count
+    result.cpu_user_ticks = cpu.cpu_user_ticks
+    result.cpu_system_ticks = cpu.cpu_system_ticks
+    return result
