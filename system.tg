@@ -1,7 +1,9 @@
-"""Bounded host-metric parsers inspired by Rust sysinfo and Go gopsutil.
+﻿"""Host information for Tigr: pure parsers (this file) and operating system adapters.
 
-The module parses caller-supplied snapshots only. It does not execute commands,
-open files, inspect other processes or make network requests.
+This file parses caller-supplied text only. It does not execute commands, open
+files, inspect other processes or make network requests. The adapters
+`system_windows` and `system_linux` read the host through the operating system
+and use these parsers; a program imports exactly one of them.
 """
 
 
@@ -17,6 +19,19 @@ class SystemSnapshot:
     load15_milli: int
     process_count: int
     error_line: int
+    free_memory: int
+    swap_total: int
+    swap_free: int
+    cpu_nice_ticks: int
+    cpu_idle_ticks: int
+    cpu_iowait_ticks: int
+    cpu_irq_ticks: int
+    cpu_softirq_ticks: int
+    cpu_steal_ticks: int
+    uptime_ms: int
+    idle_ms: int
+    boot_unix_seconds: int
+    cpu_count: int
 
     def __init__(self) -> None:
         self.total_memory = 0
@@ -28,6 +43,87 @@ class SystemSnapshot:
         self.load15_milli = 0
         self.process_count = 0
         self.error_line = 0
+        self.free_memory = 0
+        self.swap_total = 0
+        self.swap_free = 0
+        self.cpu_nice_ticks = 0
+        self.cpu_idle_ticks = 0
+        self.cpu_iowait_ticks = 0
+        self.cpu_irq_ticks = 0
+        self.cpu_softirq_ticks = 0
+        self.cpu_steal_ticks = 0
+        self.uptime_ms = 0
+        self.idle_ms = 0
+        self.boot_unix_seconds = 0
+        self.cpu_count = 0
+
+
+class OsRelease:
+    """Fields of an os-release(5) file; an absent field is the empty string."""
+
+    id: str
+    id_like: str
+    name: str
+    pretty_name: str
+    version: str
+    version_id: str
+    version_codename: str
+    build_id: str
+    variant_id: str
+
+    def __init__(self) -> None:
+        self.id = ""
+        self.id_like = ""
+        self.name = ""
+        self.pretty_name = ""
+        self.version = ""
+        self.version_id = ""
+        self.version_codename = ""
+        self.build_id = ""
+        self.variant_id = ""
+
+
+class HostInfo:
+    """Everything an adapter's `host_info()` reports. Zero or "" means unknown."""
+
+    hostname: str
+    os_name: str
+    os_version: str
+    kernel_version: str
+    arch: str
+    machine_id: str
+    cpu_count: int
+    available_parallelism: int
+    total_memory: int
+    available_memory: int
+    free_memory: int
+    swap_total: int
+    swap_free: int
+    uptime_ms: int
+    boot_unix_seconds: int
+    load1_milli: int
+    load5_milli: int
+    load15_milli: int
+
+    def __init__(self) -> None:
+        self.hostname = ""
+        self.os_name = ""
+        self.os_version = ""
+        self.kernel_version = ""
+        self.arch = ""
+        self.machine_id = ""
+        self.cpu_count = 0
+        self.available_parallelism = 0
+        self.total_memory = 0
+        self.available_memory = 0
+        self.free_memory = 0
+        self.swap_total = 0
+        self.swap_free = 0
+        self.uptime_ms = 0
+        self.boot_unix_seconds = 0
+        self.load1_milli = 0
+        self.load5_milli = 0
+        self.load15_milli = 0
 
 
 def _decimal(text: str) -> int:
@@ -77,6 +173,7 @@ def _parts(line: str) -> list[str]:
     colon: int = line.find(":")
     if colon >= 0:
         line = line[colon + 1:].strip()
+    line = line.replace("\t", " ")
     raw: list[str] = line.split(" ")
     result: list[str] = []
     for item in raw:
@@ -85,22 +182,52 @@ def _parts(line: str) -> list[str]:
     return result
 
 
+def _meminfo_value(line: str) -> int:
+    """The byte value of one /proc/meminfo line."""
+    values: list[str] = _parts(line)
+    if len(values) == 0:
+        return 0
+    unit: str = values[1] if len(values) > 1 else "kB"
+    return _bytes_value(values[0], unit)
+
+
 def parse_linux_meminfo(source: str) -> SystemSnapshot:
-    """Parse ``/proc/meminfo`` text without opening the file."""
+    """Parse ``/proc/meminfo`` text without opening the file.
+
+    ``available_memory`` is ``MemAvailable``. Kernels before 3.14 do not report
+    it, and then it is estimated as MemFree + Buffers + Cached + SReclaimable
+    (the estimate of gopsutil and sysinfo), never more than the total.
+    """
     result: SystemSnapshot = SystemSnapshot()
+    has_available: bool = False
+    buffers: int = 0
+    cached: int = 0
+    reclaimable: int = 0
     lines: list[str] = source.split("\n")
     for raw in lines:
         line: str = raw.strip()
-        if line.startswith("MemTotal:") or line.startswith("MemAvailable:"):
-            values: list[str] = _parts(line)
-            if len(values) == 0:
-                continue
-            unit: str = values[1] if len(values) > 1 else "kB"
-            amount: int = _bytes_value(values[0], unit)
-            if line.startswith("MemTotal:"):
-                result.total_memory = amount
-            else:
-                result.available_memory = amount
+        if line.startswith("MemTotal:"):
+            result.total_memory = _meminfo_value(line)
+        elif line.startswith("MemAvailable:"):
+            result.available_memory = _meminfo_value(line)
+            has_available = True
+        elif line.startswith("MemFree:"):
+            result.free_memory = _meminfo_value(line)
+        elif line.startswith("Buffers:"):
+            buffers = _meminfo_value(line)
+        elif line.startswith("Cached:"):
+            cached = _meminfo_value(line)
+        elif line.startswith("SReclaimable:"):
+            reclaimable = _meminfo_value(line)
+        elif line.startswith("SwapTotal:"):
+            result.swap_total = _meminfo_value(line)
+        elif line.startswith("SwapFree:"):
+            result.swap_free = _meminfo_value(line)
+    if not has_available and result.total_memory > 0:
+        estimate: int = result.free_memory + buffers + cached + reclaimable
+        if estimate > result.total_memory:
+            estimate = result.total_memory
+        result.available_memory = estimate
     return result
 
 
@@ -120,28 +247,295 @@ def parse_linux_loadavg(source: str) -> SystemSnapshot:
 
 
 def parse_linux_cpu_stat(source: str) -> SystemSnapshot:
-    """Parse the aggregate ``cpu`` line from ``/proc/stat``."""
+    """Parse the aggregate ``cpu`` line from ``/proc/stat``.
+
+    Reads user, nice, system, idle, iowait, irq, softirq and steal ticks;
+    fields an old kernel does not report stay zero. ``cpu_count`` is the number
+    of ``cpuN`` lines. ``boot_unix_seconds`` is the ``btime`` line.
+    """
     result: SystemSnapshot = SystemSnapshot()
     lines: list[str] = source.split("\n")
+    found: bool = False
     for raw in lines:
         line: str = raw.strip()
-        if not line.startswith("cpu "):
-            continue
-        values: list[str] = _parts(line)
-        if len(values) >= 3:
-            result.cpu_user_ticks = _decimal(values[1])
-            result.cpu_system_ticks = _decimal(values[3])
-        break
+        if line.startswith("cpu "):
+            if found:
+                continue
+            found = True
+            values: list[str] = _parts(line)
+            if len(values) >= 2:
+                result.cpu_user_ticks = _decimal(values[1])
+            if len(values) >= 3:
+                result.cpu_nice_ticks = _decimal(values[2])
+            if len(values) >= 4:
+                result.cpu_system_ticks = _decimal(values[3])
+            if len(values) >= 5:
+                result.cpu_idle_ticks = _decimal(values[4])
+            if len(values) >= 6:
+                result.cpu_iowait_ticks = _decimal(values[5])
+            if len(values) >= 7:
+                result.cpu_irq_ticks = _decimal(values[6])
+            if len(values) >= 8:
+                result.cpu_softirq_ticks = _decimal(values[7])
+            if len(values) >= 9:
+                result.cpu_steal_ticks = _decimal(values[8])
+        elif line.startswith("cpu") and len(line) > 3 and ord(line[3]) >= 48 and ord(line[3]) <= 57:
+            result.cpu_count += 1
+        elif line.startswith("btime "):
+            result.boot_unix_seconds = _decimal(line[6:].strip())
     return result
 
 
-def parse_windows_key_values(source: str) -> SystemSnapshot:
-    """Parse bounded ``NAME=VALUE`` snapshots from Windows system adapters.
+def parse_linux_uptime(source: str) -> SystemSnapshot:
+    """Parse ``/proc/uptime`` ("seconds.hundredths idle-seconds.hundredths") into milliseconds."""
+    result: SystemSnapshot = SystemSnapshot()
+    values: list[str] = _parts(source.strip())
+    if len(values) >= 1:
+        result.uptime_ms = _scaled_decimal(values[0], 1000)
+    if len(values) >= 2:
+        result.idle_ms = _scaled_decimal(values[1], 1000)
+    return result
 
-    This accepts the stable text shape emitted by commands such as
-    ``wmic OS get FreePhysicalMemory,TotalVisibleMemorySize /value`` and
-    ``wmic cpu get LoadPercentage /value``. The caller captures the text;
-    this parser never starts WMIC or any other process.
+
+def parse_linux_cpuinfo_count(source: str) -> int:
+    """Count the ``processor`` entries of ``/proc/cpuinfo``."""
+    count: int = 0
+    source_lines: list[str] = source.split("\n")
+    for raw in source_lines:
+        line: str = raw.strip()
+        if line.startswith("processor"):
+            rest: str = line[9:].strip()
+            if rest.startswith(":"):
+                count += 1
+    return count
+
+
+def _is_digits(text: str) -> bool:
+    if text == "":
+        return False
+    for char in text:
+        if ord(char) < 48 or ord(char) > 57:
+            return False
+    return True
+
+
+def parse_cpu_list(text: str) -> int:
+    """Count the CPUs of a kernel list such as ``0-3,8,10-11`` (sysfs ``online``, cpuset). 0 if malformed."""
+    total: int = 0
+    trimmed: str = text.strip()
+    if trimmed == "":
+        return 0
+    items: list[str] = trimmed.split(",")
+    for item in items:
+        part: str = item.strip()
+        dash: int = part.find("-")
+        if dash < 0:
+            if not _is_digits(part):
+                return 0
+            total += 1
+        else:
+            first: str = part[0:dash]
+            last: str = part[dash + 1:]
+            if not _is_digits(first) or not _is_digits(last):
+                return 0
+            low: int = _decimal(first)
+            high: int = _decimal(last)
+            if high < low:
+                return 0
+            total += high - low + 1
+    return total
+
+
+def parse_cgroup_cpu_max(text: str) -> int:
+    """Whole CPUs allowed by a cgroup v2 ``cpu.max`` file ("quota period" or "max period"), rounded up.
+
+    Returns 0 when there is no limit or the text is malformed.
+    """
+    values: list[str] = _parts(text.strip())
+    if len(values) < 1 or values[0] == "max":
+        return 0
+    quota: int = _decimal(values[0])
+    period: int = 100000
+    if len(values) >= 2:
+        period = _decimal(values[1])
+    if quota <= 0 or period <= 0:
+        return 0
+    return (quota + period - 1) // period
+
+
+def parse_cgroup_v1_cpu(quota_text: str, period_text: str) -> int:
+    """Whole CPUs allowed by cgroup v1 ``cpu.cfs_quota_us`` and ``cpu.cfs_period_us`` (quota -1 means none)."""
+    quota_s: str = quota_text.strip()
+    if quota_s == "" or quota_s.startswith("-"):
+        return 0
+    quota: int = _decimal(quota_s)
+    period: int = _decimal(period_text.strip())
+    if quota <= 0 or period <= 0:
+        return 0
+    return (quota + period - 1) // period
+
+
+def limit_parallelism(affinity: int, cgroup_limit: int) -> int:
+    """`available_parallelism`: the affinity count, lowered to the cgroup CPU limit when there is one; at least 1."""
+    result: int = affinity
+    if cgroup_limit > 0 and (result <= 0 or cgroup_limit < result):
+        result = cgroup_limit
+    if result < 1:
+        result = 1
+    return result
+
+
+def _unquote_os_release(value: str) -> str:
+    """Undo the shell-like quoting of an os-release value."""
+    text: str = value.strip()
+    if len(text) >= 2 and ((text[0] == "\"" and text[len(text) - 1] == "\"") or (text[0] == "'" and text[len(text) - 1] == "'")):
+        quote: str = text[0]
+        inner: str = text[1:len(text) - 1]
+        if quote == "'":
+            return inner
+        out: list[str] = []
+        i: int = 0
+        while i < len(inner):
+            c: str = inner[i]
+            if c == "\\" and i + 1 < len(inner):
+                nxt: str = inner[i + 1]
+                if nxt == "\"" or nxt == "\\" or nxt == "$" or nxt == "`":
+                    out.append(nxt)
+                    i += 2
+                    continue
+            out.append(c)
+            i += 1
+        return "".join(out)
+    return text
+
+
+def parse_os_release(source: str) -> OsRelease:
+    """Parse ``/etc/os-release`` (os-release(5)): ``KEY=value``, quoted values, ``#`` comments."""
+    result: OsRelease = OsRelease()
+    source_lines: list[str] = source.split("\n")
+    for raw in source_lines:
+        line: str = raw.strip()
+        if line == "" or line.startswith("#"):
+            continue
+        eq: int = line.find("=")
+        if eq < 1:
+            continue
+        key: str = line[0:eq]
+        value: str = _unquote_os_release(line[eq + 1:])
+        if key == "ID":
+            result.id = value
+        elif key == "ID_LIKE":
+            result.id_like = value
+        elif key == "NAME":
+            result.name = value
+        elif key == "PRETTY_NAME":
+            result.pretty_name = value
+        elif key == "VERSION":
+            result.version = value
+        elif key == "VERSION_ID":
+            result.version_id = value
+        elif key == "VERSION_CODENAME":
+            result.version_codename = value
+        elif key == "BUILD_ID":
+            result.build_id = value
+        elif key == "VARIANT_ID":
+            result.variant_id = value
+    return result
+
+
+def _is_hex(text: str) -> bool:
+    for char in text:
+        code: int = ord(char)
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102) or (code >= 65 and code <= 70)):
+            return False
+    return True
+
+
+def parse_machine_id(source: str) -> str:
+    """Validate a ``/etc/machine-id`` (machine-id(5)) value: 32 hexadecimal digits, returned in lower case.
+
+    Returns "" for anything else, including the "uninitialized" placeholder.
+    """
+    text: str = source.strip()
+    if len(text) != 32 or not _is_hex(text):
+        return ""
+    return text.lower()
+
+
+def normalize_guid(source: str) -> str:
+    """Lower-case a GUID text such as the Windows ``MachineGuid`` and drop braces; "" if it is not 8-4-4-4-12 hex."""
+    text: str = source.strip()
+    if text.startswith("{") and text.endswith("}"):
+        text = text[1:len(text) - 1]
+    text = text.lower()
+    if len(text) != 36:
+        return ""
+    groups: list[str] = text.split("-")
+    if len(groups) != 5 or len(groups[0]) != 8 or len(groups[1]) != 4 or len(groups[2]) != 4 or len(groups[3]) != 4 or len(groups[4]) != 12:
+        return ""
+    for group in groups:
+        if not _is_hex(group):
+            return ""
+    return text
+
+
+def normalize_arch(name: str) -> str:
+    """Map architecture names from uname, Windows and Go/Rust to one set: x86_64, x86, aarch64, arm, riscv64, ..."""
+    lowered: str = name.strip().lower()
+    if lowered == "amd64" or lowered == "x64" or lowered == "x86_64" or lowered == "x86-64":
+        return "x86_64"
+    if lowered == "i386" or lowered == "i486" or lowered == "i586" or lowered == "i686" or lowered == "x86":
+        return "x86"
+    if lowered == "arm64" or lowered == "aarch64" or lowered == "armv8" or lowered == "armv8l" or lowered == "armv8b":
+        return "aarch64"
+    if lowered.startswith("armv") or lowered == "arm":
+        return "arm"
+    return lowered
+
+
+def arch_from_windows(code: int) -> str:
+    """The architecture of a ``SYSTEM_INFO.wProcessorArchitecture`` code."""
+    if code == 9:
+        return "x86_64"
+    if code == 0:
+        return "x86"
+    if code == 12:
+        return "aarch64"
+    if code == 5:
+        return "arm"
+    if code == 6:
+        return "ia64"
+    return ""
+
+
+def windows_name(major: int, minor: int, build: int, workstation: bool) -> str:
+    """Marketing name of a Windows version from RtlGetVersion numbers (build 22000 and later is Windows 11)."""
+    if major == 10 and workstation:
+        return "Windows 11" if build >= 22000 else "Windows 10"
+    if major == 10:
+        if build >= 26100:
+            return "Windows Server 2025"
+        if build >= 20348:
+            return "Windows Server 2022"
+        if build >= 17763:
+            return "Windows Server 2019"
+        return "Windows Server 2016"
+    if major == 6 and minor == 3:
+        return "Windows 8.1" if workstation else "Windows Server 2012 R2"
+    if major == 6 and minor == 2:
+        return "Windows 8" if workstation else "Windows Server 2012"
+    if major == 6 and minor == 1:
+        return "Windows 7" if workstation else "Windows Server 2008 R2"
+    if major == 6 and minor == 0:
+        return "Windows Vista" if workstation else "Windows Server 2008"
+    return "Windows"
+
+
+def parse_windows_key_values(source: str) -> SystemSnapshot:
+    """Parse bounded ``NAME=VALUE`` snapshots captured from ``wmic ... /value`` (legacy).
+
+    ``wmic`` is removed from current Windows 11; use `system_windows` instead,
+    which calls the API directly. This parser never starts any process.
     """
     result: SystemSnapshot = SystemSnapshot()
     lines: list[str] = source.split("\n")
@@ -217,10 +611,21 @@ def merge_snapshots(memory: SystemSnapshot, load: SystemSnapshot, cpu: SystemSna
     result: SystemSnapshot = SystemSnapshot()
     result.total_memory = memory.total_memory
     result.available_memory = memory.available_memory
+    result.free_memory = memory.free_memory
+    result.swap_total = memory.swap_total
+    result.swap_free = memory.swap_free
     result.load1_milli = load.load1_milli
     result.load5_milli = load.load5_milli
     result.load15_milli = load.load15_milli
     result.process_count = load.process_count
     result.cpu_user_ticks = cpu.cpu_user_ticks
     result.cpu_system_ticks = cpu.cpu_system_ticks
+    result.cpu_nice_ticks = cpu.cpu_nice_ticks
+    result.cpu_idle_ticks = cpu.cpu_idle_ticks
+    result.cpu_iowait_ticks = cpu.cpu_iowait_ticks
+    result.cpu_irq_ticks = cpu.cpu_irq_ticks
+    result.cpu_softirq_ticks = cpu.cpu_softirq_ticks
+    result.cpu_steal_ticks = cpu.cpu_steal_ticks
+    result.cpu_count = cpu.cpu_count
+    result.boot_unix_seconds = cpu.boot_unix_seconds
     return result

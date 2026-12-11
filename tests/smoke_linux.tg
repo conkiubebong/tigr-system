@@ -1,0 +1,26 @@
+﻿from system_linux import *
+
+
+def main() -> int:
+    h: HostInfo = host_info()
+    print("hostname=" + h.hostname)
+    print("os_name=" + h.os_name)
+    print("os_version=" + h.os_version)
+    print("kernel=" + h.kernel_version)
+    print("arch=" + h.arch)
+    print("machine_id=" + h.machine_id)
+    print("cpu_count=" + str(h.cpu_count))
+    print("parallelism=" + str(h.available_parallelism))
+    print("total_memory=" + str(h.total_memory))
+    print("available_memory=" + str(h.available_memory))
+    print("swap_total=" + str(h.swap_total))
+    print("uptime_ms=" + str(h.uptime_ms))
+    print("boot=" + str(h.boot_unix_seconds))
+    print("load1=" + str(h.load1_milli))
+    c: SystemSnapshot = cpu_times()
+    print("stat_cpus=" + str(c.cpu_count))
+    print("idle_ticks=" + str(c.cpu_idle_ticks))
+    return 0
+
+
+main()

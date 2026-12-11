@@ -1,0 +1,107 @@
+﻿import sys
+from system import *
+
+class Tally:
+    checks: int
+    failures: int
+
+    def __init__(self) -> None:
+        self.checks = 0
+        self.failures = 0
+
+    def check(self, name: str, ok: bool) -> None:
+        self.checks += 1
+        if not ok:
+            self.failures += 1
+            print("FAIL " + name)
+
+
+def main() -> int:
+    tally: Tally = Tally()
+    # meminfo: MemAvailable present, units, swap
+    m = parse_linux_meminfo("MemTotal: 2048 kB\nMemFree: 100 kB\nMemAvailable: 512 kB\nSwapTotal: 1024 kB\nSwapFree: 24 kB\n")
+    tally.check("mem total", m.total_memory == 2097152)
+    tally.check("mem available", m.available_memory == 524288)
+    tally.check("mem free", m.free_memory == 102400)
+    tally.check("swap", m.swap_total == 1048576 and m.swap_free == 24576)
+    # old kernel: estimate MemFree + Buffers + Cached + SReclaimable
+    old = parse_linux_meminfo("MemTotal:  1000 kB\nMemFree:  100 kB\nBuffers:  50 kB\nCached:  200 kB\nSReclaimable:  25 kB\n")
+    tally.check("mem estimate", old.available_memory == 375 * 1024)
+    cap = parse_linux_meminfo("MemTotal:  100 kB\nMemFree:  90 kB\nCached:  90 kB\n")
+    tally.check("mem estimate capped", cap.available_memory == 100 * 1024)
+    tally.check("mem no total", parse_linux_meminfo("garbage").available_memory == 0)
+    tally.check("mem tabs", parse_linux_meminfo("MemTotal:\t 4 kB\n").total_memory == 4096)
+
+    # loadavg
+    load = parse_linux_loadavg("1.250 0.500 0.125 3/99 1234\n")
+    tally.check("load", load.load1_milli == 1250 and load.load5_milli == 500 and load.load15_milli == 125)
+    tally.check("load tasks", load.process_count == 99)
+    tally.check("load bad", parse_linux_loadavg("bad input").load1_milli == 0)
+    tally.check("load short", parse_linux_loadavg("0.1 0.2").load1_milli == 0)
+
+    # /proc/stat
+    stat = parse_linux_cpu_stat("cpu  10 20 30 40 50 60 70 80 0 0\ncpu0 1 2 3 4 5 6 7 8 0 0\ncpu1 1 2 3 4 5 6 7 8 0 0\nbtime 1700000000\n")
+    tally.check("stat user", stat.cpu_user_ticks == 10 and stat.cpu_nice_ticks == 20 and stat.cpu_system_ticks == 30)
+    tally.check("stat idle", stat.cpu_idle_ticks == 40 and stat.cpu_iowait_ticks == 50)
+    tally.check("stat irq", stat.cpu_irq_ticks == 60 and stat.cpu_softirq_ticks == 70 and stat.cpu_steal_ticks == 80)
+    tally.check("stat cpus", stat.cpu_count == 2)
+    tally.check("stat btime", stat.boot_unix_seconds == 1700000000)
+    short = parse_linux_cpu_stat("cpu 1 2 3\n")
+    tally.check("stat short line does not crash", short.cpu_user_ticks == 1 and short.cpu_system_ticks == 3 and short.cpu_idle_ticks == 0)
+    tally.check("stat none", parse_linux_cpu_stat("").cpu_count == 0)
+
+    # uptime
+    up = parse_linux_uptime("349560.77 24952715.88\n")
+    tally.check("uptime", up.uptime_ms == 349560770 and up.idle_ms == 24952715880)
+    tally.check("uptime bad", parse_linux_uptime("x").uptime_ms == 0)
+
+    # cpuinfo, cpu list
+    tally.check("cpuinfo", parse_linux_cpuinfo_count("processor\t: 0\nmodel name\t: x\n\nprocessor\t: 1\n") == 2)
+    tally.check("cpu list", parse_cpu_list("0-3,8,10-11\n") == 7)
+    tally.check("cpu list one", parse_cpu_list("0") == 1)
+    tally.check("cpu list bad", parse_cpu_list("3-1") == 0 and parse_cpu_list("a") == 0 and parse_cpu_list("") == 0)
+
+    # cgroups
+    tally.check("cpu.max max", parse_cgroup_cpu_max("max 100000\n") == 0)
+    tally.check("cpu.max 2", parse_cgroup_cpu_max("200000 100000\n") == 2)
+    tally.check("cpu.max 1.5 rounds up", parse_cgroup_cpu_max("150000 100000") == 2)
+    tally.check("cpu.max 0.5 rounds up", parse_cgroup_cpu_max("50000 100000") == 1)
+    tally.check("cpu.max bad", parse_cgroup_cpu_max("") == 0 and parse_cgroup_cpu_max("x y") == 0)
+    tally.check("cfs", parse_cgroup_v1_cpu("300000\n", "100000\n") == 3 and parse_cgroup_v1_cpu("-1\n", "100000") == 0)
+    tally.check("parallelism", limit_parallelism(8, 2) == 2 and limit_parallelism(8, 0) == 8 and limit_parallelism(2, 8) == 2 and limit_parallelism(0, 0) == 1)
+
+    # os-release
+    osr = parse_os_release("# c\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"13\"\nID=debian\nID_LIKE='x y'\nBUILD_ID=a\\\"b\nVERSION_CODENAME=trixie\n")
+    tally.check("os-release", osr.pretty_name == "Debian GNU/Linux 13 (trixie)" and osr.name == "Debian GNU/Linux" and osr.version_id == "13")
+    tally.check("os-release id", osr.id == "debian" and osr.id_like == "x y" and osr.version_codename == "trixie")
+    tally.check("os-release unquoted backslash", osr.build_id == "a\\\"b")
+    q = parse_os_release("NAME=\"a \\\"q\\\" \\$b\"\n")
+    tally.check("os-release escapes", q.name == "a \"q\" $b")
+
+    # machine id, guid
+    tally.check("machine-id", parse_machine_id("51C73cb426574bb994d751e1bd0e8fdb\n") == "51c73cb426574bb994d751e1bd0e8fdb")
+    tally.check("machine-id bad", parse_machine_id("uninitialized\n") == "" and parse_machine_id("abc") == "" and parse_machine_id("zz" + "0" * 30) == "")
+    tally.check("guid", normalize_guid("{04A4A55D-CAB7-4E11-A20C-56718E97B124}") == "04a4a55d-cab7-4e11-a20c-56718e97b124")
+    tally.check("guid bad", normalize_guid("04a4a55dcab74e11a20c56718e97b124") == "" and normalize_guid("") == "")
+
+    # arch and Windows names
+    tally.check("arch", normalize_arch("AMD64") == "x86_64" and normalize_arch("x86_64\n") == "x86_64" and normalize_arch("i686") == "x86")
+    tally.check("arch arm", normalize_arch("arm64") == "aarch64" and normalize_arch("armv7l") == "arm" and normalize_arch("riscv64") == "riscv64")
+    tally.check("arch windows", arch_from_windows(9) == "x86_64" and arch_from_windows(12) == "aarch64" and arch_from_windows(0) == "x86" and arch_from_windows(99) == "")
+    tally.check("windows 10", windows_name(10, 0, 19045, True) == "Windows 10")
+    tally.check("windows 11", windows_name(10, 0, 22631, True) == "Windows 11")
+    tally.check("windows server", windows_name(10, 0, 20348, False) == "Windows Server 2022" and windows_name(6, 1, 7601, True) == "Windows 7")
+
+    # legacy parsers keep working
+    windows = parse_windows_key_values("TotalVisibleMemorySize=1048576\nFreePhysicalMemory=524288\nLoadPercentage=37\n")
+    tally.check("wmic", windows.total_memory == 1073741824 and windows.available_memory == 536870912 and windows.load1_milli == 370)
+    tally.check("vm_stat", parse_macos_vm_stat("Pages free: 10.\nPages inactive: 20.\nPages speculative: 2.\n", 4096).available_memory == 131072)
+    tally.check("sysctl", parse_macos_sysctl("hw.memsize: 17179869184\n").total_memory == 17179869184)
+    merged = merge_snapshots(m, load, stat)
+    tally.check("merge", merged.total_memory == 2097152 and merged.load1_milli == 1250 and merged.cpu_user_ticks == 10 and merged.cpu_count == 2 and merged.swap_total == 1048576)
+
+    print("test_parsers: " + str(tally.checks) + " checks, " + str(tally.failures) + " failures")
+    return 1 if tally.failures > 0 else 0
+
+
+sys.exit(main())

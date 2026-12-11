@@ -1,0 +1,319 @@
+﻿"""Linux host information: hostname, CPUs, memory, uptime, OS release, machine id.
+
+Calls libc (`libc.so.6`) and reads `/proc`, `/sys` and `/etc` with open(2) and
+read(2). Build with `daomai build --target linux-x64`. Import this file or
+`system_windows`, never both: a Linux program that declares a kernel32 function
+stops at start, and a Windows program that declares libc does not load.
+
+Buffers come from libc `calloc` and addresses are passed as `int`: in compiler
+0.2.4 the Linux build has no `mem.alloc` and crashes on a `list[u8]` argument of
+an extern call (see tigr-serial).
+"""
+
+import mem
+from system import *
+
+
+@extern("C", dll="libc.so.6")
+def open64(path: int, flags: i32, mode: u32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def __close(fd: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def __read(fd: i32, buf: int, count: int) -> int:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def calloc(count: int, size: int) -> int:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def free(p: int) -> None:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def gethostname(name: int, size: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def uname(buf: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def sysconf(name: i32) -> int:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def sched_getaffinity(pid: i32, size: int, mask: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def sysinfo(buf: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def time(out: int) -> int:
+    pass
+
+
+SC_NPROCESSORS_ONLN: int = 84
+SC_NPROCESSORS_CONF: int = 83
+UNAME_FIELD: int = 65
+
+
+def _cstr(text: str) -> int:
+    """A NUL terminated copy of `text` in a calloc block; release it with `free`."""
+    raw: list[u8] = text.encode_utf8z()
+    block: int = calloc(len(raw) + 1, 1)
+    for i in range(len(raw)):
+        mem.write_u8(block + i, int(raw[i]))
+    return block
+
+
+def _text_at(address: int, limit: int) -> str:
+    """The NUL terminated bytes at `address` (at most `limit`) as UTF-8 text."""
+    raw: list[u8] = []
+    for i in range(limit):
+        b: int = mem.read_u8(address + i)
+        if b == 0:
+            break
+        raw.append(u8(b))
+    return raw.decode_utf8()
+
+
+def read_text(path: str, limit: int = 1048576) -> str:
+    """The text of a small file such as `/proc/meminfo`; "" when it cannot be read."""
+    cpath: int = _cstr(path)
+    fd: int = int(open64(cpath, i32(0), u32(0)))
+    free(cpath)
+    if fd < 0:
+        return ""
+    chunk: int = calloc(65536, 1)
+    raw: list[u8] = []
+    while len(raw) < limit:
+        n: int = __read(i32(fd), chunk, 65536)
+        if n <= 0:
+            break
+        for i in range(n):
+            raw.append(u8(mem.read_u8(chunk + i)))
+    free(chunk)
+    __close(i32(fd))
+    return raw.decode_utf8()
+
+
+def hostname() -> str:
+    """The host name (gethostname(2)); "" on failure."""
+    buf: int = calloc(256, 1)
+    result: str = ""
+    if int(gethostname(buf, 255)) == 0:
+        result = _text_at(buf, 255)
+    free(buf)
+    return result
+
+
+def _uname_field(index: int) -> str:
+    buf: int = calloc(UNAME_FIELD * 6 + 16, 1)
+    result: str = ""
+    if int(uname(buf)) == 0:
+        result = _text_at(buf + index * UNAME_FIELD, UNAME_FIELD)
+    free(buf)
+    return result
+
+
+def kernel_name() -> str:
+    """uname sysname, "Linux"."""
+    return _uname_field(0)
+
+
+def kernel_release() -> str:
+    """uname release, for example "6.6.87.2-microsoft-standard-WSL2"."""
+    return _uname_field(2)
+
+
+def kernel_version() -> str:
+    """uname version (the build string)."""
+    return _uname_field(3)
+
+
+def arch() -> str:
+    """The machine architecture normalized by `normalize_arch` ("x86_64", "aarch64", ...)."""
+    return normalize_arch(_uname_field(4))
+
+
+def cpu_count() -> int:
+    """Logical CPUs that are online (sysconf(_SC_NPROCESSORS_ONLN)), at least 1."""
+    n: int = sysconf(i32(SC_NPROCESSORS_ONLN))
+    if n < 1:
+        n = parse_cpu_list(read_text("/sys/devices/system/cpu/online"))
+    if n < 1:
+        n = parse_linux_cpuinfo_count(read_text("/proc/cpuinfo"))
+    return n if n >= 1 else 1
+
+
+def affinity_count() -> int:
+    """CPUs this process may run on (sched_getaffinity); 0 when the call fails."""
+    mask: int = calloc(128, 1)
+    count: int = 0
+    if int(sched_getaffinity(i32(0), 128, mask)) == 0:
+        for i in range(128):
+            b: int = mem.read_u8(mask + i)
+            while b != 0:
+                count += b & 1
+                b = b >> 1
+    free(mask)
+    return count
+
+
+def _cgroup_limit() -> int:
+    """The CPU limit of this process's cgroup (v2 `cpu.max`, then v1 CFS quota), the smallest up the tree; 0 if none."""
+    best: int = 0
+    own: str = read_text("/proc/self/cgroup")
+    path: str = ""
+    own_lines: list[str] = own.split("\n")
+    for raw in own_lines:
+        line: str = raw.strip()
+        if line.startswith("0::"):
+            path = line[3:]
+    if path != "":
+        while True:
+            limit: int = parse_cgroup_cpu_max(read_text("/sys/fs/cgroup" + path + "/cpu.max"))
+            if limit > 0 and (best == 0 or limit < best):
+                best = limit
+            slash: int = path.rfind("/")
+            if slash <= 0:
+                break
+            path = path[0:slash]
+        limit = parse_cgroup_cpu_max(read_text("/sys/fs/cgroup/cpu.max"))
+        if limit > 0 and (best == 0 or limit < best):
+            best = limit
+    if best == 0:
+        quota: str = read_text("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+        if quota != "":
+            best = parse_cgroup_v1_cpu(quota, read_text("/sys/fs/cgroup/cpu/cpu.cfs_period_us"))
+    return best
+
+
+def available_parallelism() -> int:
+    """Threads worth running: the affinity mask lowered to the cgroup CPU limit, at least 1 (as Rust `available_parallelism`)."""
+    return limit_parallelism(affinity_count(), _cgroup_limit())
+
+
+def memory() -> SystemSnapshot:
+    """Memory and swap in bytes from `/proc/meminfo` (see `parse_linux_meminfo`); falls back to sysinfo(2)."""
+    snapshot: SystemSnapshot = parse_linux_meminfo(read_text("/proc/meminfo"))
+    if snapshot.total_memory == 0:
+        buf: int = calloc(128, 1)
+        if int(sysinfo(buf)) == 0:
+            unit: int = mem.read_u32(buf + 104)
+            if unit == 0:
+                unit = 1
+            snapshot.total_memory = mem.read_i64(buf + 32) * unit
+            snapshot.free_memory = mem.read_i64(buf + 40) * unit
+            snapshot.available_memory = snapshot.free_memory + mem.read_i64(buf + 56) * unit
+            snapshot.swap_total = mem.read_i64(buf + 64) * unit
+            snapshot.swap_free = mem.read_i64(buf + 72) * unit
+        free(buf)
+    return snapshot
+
+
+def load_average() -> SystemSnapshot:
+    """Load averages in thousandths and the task count from `/proc/loadavg`."""
+    return parse_linux_loadavg(read_text("/proc/loadavg"))
+
+
+def cpu_times() -> SystemSnapshot:
+    """Cumulative CPU ticks (USER_HZ, normally 100 per second) and the CPU count from `/proc/stat`."""
+    return parse_linux_cpu_stat(read_text("/proc/stat"))
+
+
+def uptime_ms() -> int:
+    """Milliseconds since boot, including suspend time (`/proc/uptime`), falling back to sysinfo(2)."""
+    ms: int = parse_linux_uptime(read_text("/proc/uptime")).uptime_ms
+    if ms == 0:
+        buf: int = calloc(128, 1)
+        if int(sysinfo(buf)) == 0:
+            ms = mem.read_i64(buf) * 1000
+        free(buf)
+    return ms
+
+
+def boot_unix_seconds() -> int:
+    """Boot time as Unix seconds (`btime` of `/proc/stat`), or now minus the uptime."""
+    boot: int = parse_linux_cpu_stat(read_text("/proc/stat")).boot_unix_seconds
+    if boot == 0:
+        now: int = time(0)
+        boot = now - uptime_ms() // 1000
+    return boot
+
+
+def os_release() -> OsRelease:
+    """`/etc/os-release`, else `/usr/lib/os-release`."""
+    text: str = read_text("/etc/os-release")
+    if text == "":
+        text = read_text("/usr/lib/os-release")
+    return parse_os_release(text)
+
+
+def os_name() -> str:
+    """The distribution name (PRETTY_NAME, else NAME, else "Linux")."""
+    release: OsRelease = os_release()
+    if release.pretty_name != "":
+        return release.pretty_name
+    if release.name != "":
+        return release.name
+    return "Linux"
+
+
+def os_version() -> str:
+    """The distribution VERSION_ID, else the kernel release."""
+    release: OsRelease = os_release()
+    if release.version_id != "":
+        return release.version_id
+    return kernel_release()
+
+
+def machine_id() -> str:
+    """The 32 hex digit machine id of `/etc/machine-id` (or the D-Bus copy); "" if there is none."""
+    id: str = parse_machine_id(read_text("/etc/machine-id", 4096))
+    if id == "":
+        id = parse_machine_id(read_text("/var/lib/dbus/machine-id", 4096))
+    return id
+
+
+def host_info() -> HostInfo:
+    """Collect everything above into one `HostInfo`."""
+    info: HostInfo = HostInfo()
+    info.hostname = hostname()
+    info.os_name = os_name()
+    info.os_version = os_version()
+    info.kernel_version = kernel_release()
+    info.arch = arch()
+    info.machine_id = machine_id()
+    info.cpu_count = cpu_count()
+    info.available_parallelism = available_parallelism()
+    snap: SystemSnapshot = memory()
+    info.total_memory = snap.total_memory
+    info.available_memory = snap.available_memory
+    info.free_memory = snap.free_memory
+    info.swap_total = snap.swap_total
+    info.swap_free = snap.swap_free
+    info.uptime_ms = uptime_ms()
+    info.boot_unix_seconds = boot_unix_seconds()
+    load: SystemSnapshot = load_average()
+    info.load1_milli = load.load1_milli
+    info.load5_milli = load.load5_milli
+    info.load15_milli = load.load15_milli
+    return info

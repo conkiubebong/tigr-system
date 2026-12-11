@@ -1,0 +1,314 @@
+"""Windows host information: hostname, CPUs, memory, uptime, OS version, machine id.
+
+Calls the Windows API directly (kernel32, ntdll, advapi32); no `wmic`, no
+PowerShell and no child process. Import this file or `system_linux`, never
+both: a Windows program that declares libc does not load.
+
+Declarations follow tigr-win32 (`GetTickCount64`, `Sleep`, ...), so a program can
+combine both modules. Addresses are `int`, blocks come from `mem.alloc`.
+"""
+
+import mem
+from system import *
+
+
+@extern("C", dll="kernel32.dll")
+def GetTickCount64() -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetComputerNameExW(kind: u32, buffer: int, size: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GlobalMemoryStatusEx(buffer: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetNativeSystemInfo(buffer: int) -> None:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetActiveProcessorCount(group: u16) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetProcessAffinityMask(process: int, process_mask: int, system_mask: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetSystemTimeAsFileTime(buffer: int) -> None:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetSystemTimes(idle: int, kernel: int, user: int) -> i32:
+    pass
+
+
+@extern("C", dll="ntdll.dll")
+def RtlGetVersion(buffer: int) -> i32:
+    pass
+
+
+@extern("C", dll="advapi32.dll")
+def RegGetValueW(key: int, subkey: int, value: int, flags: u32, kind: int, data: int, size: int) -> i32:
+    pass
+
+
+HKEY_LOCAL_MACHINE: int = -2147483646
+RRF_RT_REG_SZ: int = 2
+RRF_SUBKEY_WOW6464KEY: int = 65536
+COMPUTER_NAME_PHYSICAL_DNS_HOSTNAME: int = 5
+ALL_PROCESSOR_GROUPS: int = 65535
+FILETIME_UNIX_EPOCH_SECONDS: int = 11644473600
+
+
+def _wide(text: str) -> int:
+    """UTF-16 copy of `text` with a terminating 0 in a `mem.alloc` block; release it with `mem.free`."""
+    units: list[u16] = text.encode_utf16z()
+    block: int = mem.alloc(len(units) * 2 + 2)
+    for i in range(len(units)):
+        mem.write_u16(block + 2 * i, int(units[i]))
+    mem.write_u16(block + 2 * len(units), 0)
+    return block
+
+
+def _from_wide(address: int, limit: int) -> str:
+    """The text of the UTF-16 units at `address`, up to a 0 unit or `limit` units."""
+    out: list[str] = []
+    k: int = 0
+    while k < limit:
+        u: int = mem.read_u16(address + 2 * k)
+        if u == 0:
+            break
+        k += 1
+        if u >= 55296 and u < 56320 and k < limit:
+            v: int = mem.read_u16(address + 2 * k)
+            if v >= 56320 and v < 57344:
+                u = 65536 + (u - 55296) * 1024 + (v - 56320)
+                k += 1
+        if u >= 55296 and u < 57344:
+            u = 65533
+        out.append(chr(u))
+    return "".join(out)
+
+
+def registry_string(subkey: str, name: str) -> str:
+    """A REG_SZ value of HKEY_LOCAL_MACHINE (64-bit view); "" if it is missing or not a string."""
+    key: int = _wide(subkey)
+    value: int = _wide(name)
+    data: int = mem.alloc(2048)
+    size: int = mem.alloc(8)
+    mem.write_u32(size, 2046)
+    status: int = int(RegGetValueW(HKEY_LOCAL_MACHINE, key, value, u32(RRF_RT_REG_SZ + RRF_SUBKEY_WOW6464KEY), 0, data, size))
+    result: str = ""
+    if status == 0:
+        result = _from_wide(data, 1023)
+    mem.free(data)
+    mem.free(size)
+    mem.free(key)
+    mem.free(value)
+    return result
+
+
+def hostname() -> str:
+    """The physical DNS host name (ComputerNamePhysicalDnsHostname, as the Rust `hostname` crate); "" on failure."""
+    buffer: int = mem.alloc(1024)
+    size: int = mem.alloc(8)
+    mem.write_u32(size, 512)
+    result: str = ""
+    if int(GetComputerNameExW(u32(COMPUTER_NAME_PHYSICAL_DNS_HOSTNAME), buffer, size)) != 0:
+        result = _from_wide(buffer, 512)
+    mem.free(buffer)
+    mem.free(size)
+    return result
+
+
+def cpu_count() -> int:
+    """Logical processors in all processor groups (GetActiveProcessorCount), at least 1."""
+    n: int = int(GetActiveProcessorCount(u16(ALL_PROCESSOR_GROUPS)))
+    if n < 1:
+        info: int = mem.alloc(64)
+        GetNativeSystemInfo(info)
+        n = mem.read_u32(info + 32)
+        mem.free(info)
+    return n if n >= 1 else 1
+
+
+def available_parallelism() -> int:
+    """Threads worth running: processors in this process's affinity mask (its processor group), at least 1."""
+    masks: int = mem.alloc(16)
+    count: int = 0
+    if int(GetProcessAffinityMask(GetCurrentProcess(), masks, masks + 8)) != 0:
+        bits: int = mem.read_i64(masks)
+        for i in range(64):
+            count += (bits >> i) & 1
+    mem.free(masks)
+    total: int = cpu_count()
+    if count < 1:
+        return total
+    return count if count < total else total
+
+
+def memory() -> SystemSnapshot:
+    """Physical memory in bytes. `swap_*` is the page file: commit limit minus physical memory (an estimate)."""
+    snapshot: SystemSnapshot = SystemSnapshot()
+    buffer: int = mem.alloc(64)
+    mem.write_u32(buffer, 64)
+    if int(GlobalMemoryStatusEx(buffer)) != 0:
+        total: int = mem.read_i64(buffer + 8)
+        avail: int = mem.read_i64(buffer + 16)
+        page_total: int = mem.read_i64(buffer + 24)
+        page_free: int = mem.read_i64(buffer + 32)
+        snapshot.total_memory = total
+        snapshot.available_memory = avail
+        snapshot.free_memory = avail
+        if page_total > total:
+            snapshot.swap_total = page_total - total
+        if page_free > avail:
+            snapshot.swap_free = page_free - avail
+        if snapshot.swap_free > snapshot.swap_total:
+            snapshot.swap_free = snapshot.swap_total
+    mem.free(buffer)
+    return snapshot
+
+
+def load_average() -> SystemSnapshot:
+    """Windows has no load average: every field is zero."""
+    return SystemSnapshot()
+
+
+def cpu_times() -> SystemSnapshot:
+    """Cumulative CPU time since boot in 10 ms ticks (as Linux USER_HZ 100): user, system (kernel minus idle) and idle."""
+    snapshot: SystemSnapshot = SystemSnapshot()
+    buffer: int = mem.alloc(32)
+    if int(GetSystemTimes(buffer, buffer + 8, buffer + 16)) != 0:
+        idle: int = mem.read_i64(buffer) // 100000
+        kernel: int = mem.read_i64(buffer + 8) // 100000
+        user: int = mem.read_i64(buffer + 16) // 100000
+        snapshot.cpu_idle_ticks = idle
+        snapshot.cpu_system_ticks = kernel - idle if kernel > idle else 0
+        snapshot.cpu_user_ticks = user
+    mem.free(buffer)
+    snapshot.cpu_count = cpu_count()
+    return snapshot
+
+
+def uptime_ms() -> int:
+    """Milliseconds since boot (GetTickCount64, which does not count time spent hibernating)."""
+    return GetTickCount64()
+
+
+def unix_seconds() -> int:
+    """The current Unix time in seconds."""
+    buffer: int = mem.alloc(8)
+    GetSystemTimeAsFileTime(buffer)
+    ticks: int = mem.read_i64(buffer)
+    mem.free(buffer)
+    return ticks // 10000000 - FILETIME_UNIX_EPOCH_SECONDS
+
+
+def boot_unix_seconds() -> int:
+    """Boot time as Unix seconds: now minus the uptime."""
+    return unix_seconds() - uptime_ms() // 1000
+
+
+class WindowsVersion:
+    """RtlGetVersion numbers."""
+
+    major: int
+    minor: int
+    build: int
+    workstation: bool
+
+    def __init__(self) -> None:
+        self.major = 0
+        self.minor = 0
+        self.build = 0
+        self.workstation = True
+
+
+def windows_version() -> WindowsVersion:
+    """The true OS version (RtlGetVersion is not subject to the manifest lie of GetVersionEx)."""
+    result: WindowsVersion = WindowsVersion()
+    buffer: int = mem.alloc(288)
+    for i in range(288):
+        mem.write_u8(buffer + i, 0)
+    mem.write_u32(buffer, 284)
+    if int(RtlGetVersion(buffer)) == 0:
+        result.major = mem.read_u32(buffer + 4)
+        result.minor = mem.read_u32(buffer + 8)
+        result.build = mem.read_u32(buffer + 12)
+        result.workstation = mem.read_u8(buffer + 282) == 1
+    mem.free(buffer)
+    return result
+
+
+def os_name() -> str:
+    """"Windows 11", "Windows 10", "Windows Server 2022", ... from `windows_name`."""
+    version: WindowsVersion = windows_version()
+    return windows_name(version.major, version.minor, version.build, version.workstation)
+
+
+def os_version() -> str:
+    """"major.minor.build", for example "10.0.19045"."""
+    version: WindowsVersion = windows_version()
+    return str(version.major) + "." + str(version.minor) + "." + str(version.build)
+
+
+def kernel_version() -> str:
+    """The same as `os_version`: the NT version is the kernel version."""
+    return os_version()
+
+
+def os_product_name() -> str:
+    """The ProductName registry value ("Windows 10 Pro"; Windows 11 still reports "Windows 10" there)."""
+    return registry_string("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "ProductName")
+
+
+def arch() -> str:
+    """The native architecture normalized by `arch_from_windows` ("x86_64", "aarch64", ...)."""
+    info: int = mem.alloc(64)
+    GetNativeSystemInfo(info)
+    code: int = mem.read_u16(info)
+    mem.free(info)
+    return arch_from_windows(code)
+
+
+def machine_id() -> str:
+    """The MachineGuid of HKLM\\SOFTWARE\\Microsoft\\Cryptography as a lower-case GUID; "" if unreadable."""
+    return normalize_guid(registry_string("SOFTWARE\\Microsoft\\Cryptography", "MachineGuid"))
+
+
+def host_info() -> HostInfo:
+    """Collect everything above into one `HostInfo`."""
+    info: HostInfo = HostInfo()
+    info.hostname = hostname()
+    info.os_name = os_name()
+    info.os_version = os_version()
+    info.kernel_version = kernel_version()
+    info.arch = arch()
+    info.machine_id = machine_id()
+    info.cpu_count = cpu_count()
+    info.available_parallelism = available_parallelism()
+    snap: SystemSnapshot = memory()
+    info.total_memory = snap.total_memory
+    info.available_memory = snap.available_memory
+    info.free_memory = snap.free_memory
+    info.swap_total = snap.swap_total
+    info.swap_free = snap.swap_free
+    info.uptime_ms = uptime_ms()
+    info.boot_unix_seconds = boot_unix_seconds()
+    return info

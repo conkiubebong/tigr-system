@@ -6,3 +6,4 @@ work/
 planning/
 __tgcache__/
 *.exe
+tests/out/
